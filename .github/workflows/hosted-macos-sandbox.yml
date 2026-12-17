@@ -1,0 +1,126 @@
+name: Hosted macOS Sandbox preflight
+
+'on':
+  push:
+    branches:
+      - diagnostics/hosted-macos-sandbox-v011
+
+permissions: {}
+
+jobs:
+  seatbelt-preflight:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Inspect macOS and probe Seatbelt with disposable inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          sw_vers
+          test "$(uname -m)" = arm64
+          python3 -I - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import signal
+          import subprocess
+          import sys
+          import tempfile
+
+          sandbox = "/usr/bin/sandbox-exec"
+          if not os.access(sandbox, os.X_OK):
+              raise SystemExit("sandbox-exec unavailable")
+          print("sandbox-exec available", flush=True)
+
+          def check(label, argv, env=None):
+              print(label, flush=True)
+              try:
+                  result = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, timeout=12)
+              except subprocess.TimeoutExpired:
+                  print(f"{label} timed out", flush=True)
+                  return False
+              except OSError as error:
+                  print(f"{label} failed to start (errno {error.errno})", flush=True)
+                  return False
+              print(f"{label} exit={result.returncode}", flush=True)
+              return result.returncode == 0
+
+          def version(label, tool, arg, env=None):
+              path = shutil.which(tool)
+              if path is None:
+                  print(f"{label} unavailable", flush=True)
+                  return False
+              print(f"{label} executable={path} resolved={Path(path).resolve(strict=True)}", flush=True)
+              return check(label, [path, arg], env)
+
+          versions_ok = all([
+              version("Python", sys.executable, "--version"),
+              version("Git", "git", "--version"),
+              version("Go", "go", "version", {**os.environ, "GOTOOLCHAIN": "local", "GOENV": "off"}),
+              version("Make", "make", "--version"),
+          ])
+
+          writes = """
+          import errno
+          from pathlib import Path
+          import sys
+          Path(sys.argv[1]).write_text("allowed")
+          try:
+              with Path(sys.argv[2]).open("ab") as target:
+                  target.write(b"unexpected")
+          except OSError as error:
+              if error.errno not in (errno.EPERM, errno.EACCES):
+                  raise
+              print(f"dummy outside write refused (errno {error.errno})")
+          else:
+              raise SystemExit("dummy outside write was allowed")
+          """
+          network = """
+          import errno
+          import socket
+          try:
+              with socket.socket() as endpoint:
+                  endpoint.bind(("127.0.0.1", 0))
+          except OSError as error:
+              if error.errno not in (errno.EPERM, errno.EACCES):
+                  raise
+              print(f"loopback bind refused (errno {error.errno})")
+          else:
+              raise SystemExit("loopback bind was allowed")
+          """
+
+          with tempfile.TemporaryDirectory(prefix="seatbelt-preflight-", dir=os.environ["RUNNER_TEMP"]) as temp:
+              root = Path(temp).resolve()
+              allowed = root / "allowed"
+              allowed.mkdir()
+              sentinel = root / "dummy.txt"
+              sentinel.write_bytes(b"control")
+              inner = (
+                  "(version 1) (allow default) (deny file-write*) "
+                  f"(allow file-write* (subpath {json.dumps(str(allowed))}))"
+              )
+              outer = (
+                  "(version 1) (allow default) (deny network*) (deny file-write*) "
+                  f"(allow file-write* (subpath {json.dumps(str(root))}))"
+              )
+              inner_probe = [sandbox, "-p", inner, sys.executable, "-I", "-B", "-c", writes,
+                             str(allowed / "write.txt"), str(sentinel)]
+              inner_ok = check("Inner Seatbelt", inner_probe)
+              outer_ok = check("Outer Seatbelt", [sandbox, "-p", outer, sys.executable, "-I", "-B", "-c", network])
+              nested_ok = check("Nested Seatbelt", [sandbox, "-p", outer, *inner_probe])
+              files_ok = sentinel.read_bytes() == b"control" and (allowed / "write.txt").read_text() == "allowed"
+
+          with subprocess.Popen(["/bin/sleep", "30"], stdin=subprocess.DEVNULL) as child:
+              try:
+                  child.terminate()
+                  child_exit = child.wait(timeout=5)
+              finally:
+                  if child.poll() is None:
+                      child.kill()
+                      child.wait(timeout=5)
+          print(f"Direct child collected exit={child_exit}", flush=True)
+          if not all([versions_ok, inner_ok, outer_ok, nested_ok, files_ok, child_exit == -signal.SIGTERM]):
+              raise SystemExit("Hosted Seatbelt preflight did not pass")
+          PY

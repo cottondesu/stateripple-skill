@@ -2,6 +2,10 @@ name: CI
 
 on:
   push:
+    branches-ignore:
+      - diagnostics/hosted-macos-sandbox-v011
+    tags:
+      - "**"
   pull_request:
 
 permissions:
